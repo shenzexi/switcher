@@ -127,6 +127,102 @@ static rule_t *parse_rule(cJSON *rule_json) {
     cJSON *blacklist = cJSON_GetObjectItem(rule_json, "blacklist");
     rule->blacklist = parse_blacklist(blacklist);
     
+    cJSON *http_disguise = cJSON_GetObjectItem(rule_json, "http_disguise");
+    if (http_disguise && cJSON_IsObject(http_disguise)) {
+        cJSON *enabled = cJSON_GetObjectItem(http_disguise, "enabled");
+        if (enabled && cJSON_IsTrue(enabled)) {
+            rule->http_disguise = http_disguise_create();
+            cJSON *headers = cJSON_GetObjectItem(http_disguise, "headers");
+            if (headers && cJSON_IsObject(headers)) {
+                cJSON *header = NULL;
+                cJSON_ArrayForEach(header, headers) {
+                    if (cJSON_IsString(header)) {
+                        http_disguise_add_header(rule->http_disguise, header->string, header->valuestring);
+                    }
+                }
+            }
+        }
+    }
+    
+    cJSON *tls_disguise = cJSON_GetObjectItem(rule_json, "tls_disguise");
+    if (tls_disguise && cJSON_IsObject(tls_disguise)) {
+        cJSON *enabled = cJSON_GetObjectItem(tls_disguise, "enabled");
+        if (enabled && cJSON_IsTrue(enabled)) {
+            cJSON *cn = cJSON_GetObjectItem(tls_disguise, "common_name");
+            const char *common_name = (cn && cJSON_IsString(cn)) ? cn->valuestring : "www.example.com";
+            rule->tls_disguise = tls_disguise_create(common_name);
+            tls_disguise_generate_cert(rule->tls_disguise);
+        }
+    }
+    
+    cJSON *routing = cJSON_GetObjectItem(rule_json, "routing");
+    if (routing && cJSON_IsObject(routing)) {
+        cJSON *enabled = cJSON_GetObjectItem(routing, "enabled");
+        if (enabled && cJSON_IsTrue(enabled)) {
+            rule->routing = routing_config_create();
+            cJSON *conditions = cJSON_GetObjectItem(routing, "conditions");
+            if (conditions && cJSON_IsArray(conditions)) {
+                cJSON *cond_json;
+                cJSON_ArrayForEach(cond_json, conditions) {
+                    cJSON *target = cJSON_GetObjectItem(cond_json, "target");
+                    if (target && cJSON_IsString(target)) {
+                        routing_condition_t *cond = routing_condition_create(target->valuestring);
+                        
+                        cJSON *time_ranges = cJSON_GetObjectItem(cond_json, "time_ranges");
+                        if (time_ranges && cJSON_IsArray(time_ranges)) {
+                            cJSON *tr;
+                            cJSON_ArrayForEach(tr, time_ranges) {
+                                cJSON *start = cJSON_GetObjectItem(tr, "start");
+                                cJSON *end = cJSON_GetObjectItem(tr, "end");
+                                if (start && end && cJSON_IsString(start) && cJSON_IsString(end)) {
+                                    int sh, sm, eh, em;
+                                    if (sscanf(start->valuestring, "%d:%d", &sh, &sm) == 2 &&
+                                        sscanf(end->valuestring, "%d:%d", &eh, &em) == 2) {
+                                        routing_condition_add_time_range(cond, sh, sm, eh, em);
+                                    }
+                                }
+                            }
+                        }
+                        
+                        cJSON *ip_ranges = cJSON_GetObjectItem(cond_json, "ip_ranges");
+                        if (ip_ranges && cJSON_IsArray(ip_ranges)) {
+                            cJSON *ir;
+                            cJSON_ArrayForEach(ir, ip_ranges) {
+                                cJSON *start = cJSON_GetObjectItem(ir, "start");
+                                cJSON *end = cJSON_GetObjectItem(ir, "end");
+                                if (start && end && cJSON_IsString(start) && cJSON_IsString(end)) {
+                                    routing_condition_add_ip_range(cond, start->valuestring, end->valuestring);
+                                }
+                            }
+                        }
+                        
+                        routing_config_add_condition(rule->routing, cond);
+                    }
+                }
+            }
+        }
+    }
+    
+    cJSON *traffic_log = cJSON_GetObjectItem(rule_json, "traffic_log");
+    if (traffic_log && cJSON_IsObject(traffic_log)) {
+        cJSON *enabled = cJSON_GetObjectItem(traffic_log, "enabled");
+        if (enabled && cJSON_IsTrue(enabled)) {
+            cJSON *log_file = cJSON_GetObjectItem(traffic_log, "log_file");
+            const char *file = (log_file && cJSON_IsString(log_file)) ? log_file->valuestring : "traffic.log";
+            rule->traffic_log = traffic_log_create(file);
+            
+            cJSON *log_content = cJSON_GetObjectItem(traffic_log, "log_content");
+            if (log_content && cJSON_IsTrue(log_content)) {
+                rule->traffic_log->log_content = true;
+            }
+            
+            cJSON *max_bytes = cJSON_GetObjectItem(traffic_log, "max_content_bytes");
+            if (max_bytes && cJSON_IsNumber(max_bytes)) {
+                rule->traffic_log->max_content_bytes = (size_t)max_bytes->valuedouble;
+            }
+        }
+    }
+    
     cJSON *targets = cJSON_GetObjectItem(rule_json, "targets");
     if (!targets || !cJSON_IsArray(targets)) {
         log_error("Rule missing targets");
@@ -196,6 +292,11 @@ config_t *config_load(const char *path) {
         config->log_level = parse_log_level(log_level->valuestring);
     } else {
         config->log_level = LOG_LEVEL_INFO;
+    }
+    
+    cJSON *crypto_key = cJSON_GetObjectItem(root, "crypto_key");
+    if (crypto_key && cJSON_IsString(crypto_key)) {
+        config->crypto_key = strdup(crypto_key->valuestring);
     }
     
     cJSON *rules = cJSON_GetObjectItem(root, "rules");
@@ -274,7 +375,24 @@ void config_free(config_t *config) {
             node = next;
         }
         
+        if (rule->http_disguise) {
+            http_disguise_free(rule->http_disguise);
+        }
+        if (rule->tls_disguise) {
+            tls_disguise_free(rule->tls_disguise);
+        }
+        if (rule->routing) {
+            routing_config_free(rule->routing);
+        }
+        if (rule->traffic_log) {
+            traffic_log_free(rule->traffic_log);
+        }
+        
         free(rule);
+    }
+    
+    if (config->crypto_key) {
+        free(config->crypto_key);
     }
     
     free(config->rules);

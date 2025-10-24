@@ -3,6 +3,7 @@
 *.so
 *.a
 switcher
+c_version/switcher
 
 # Go compiled files
 *.exe
@@ -15,6 +16,18 @@ switcher
 
 # Output of the go coverage tool
 *.out
+
+# Traffic and test logs
+*.log
+c_version/*.log
+traffic*.log
+
+# Test configurations
+config_test.json
+config_*_test.json
+
+# Crypto test binaries
+test_crypto
 
 # IDE files
 .vscode/

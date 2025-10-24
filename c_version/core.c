@@ -1,5 +1,7 @@
 #include "core.h"
 #include "logger.h"
+#include "traffic_log.h"
+#include "routing.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,6 +18,7 @@
 typedef struct {
     int client_fd;
     rule_t *rule;
+    char client_ip[INET_ADDRSTRLEN];
 } connection_arg_t;
 
 static int parse_address(const char *addr, char *host, int *port) {
@@ -67,55 +70,90 @@ static int connect_target(const char *address) {
     return sockfd;
 }
 
+typedef struct {
+    int src;
+    int dst;
+    traffic_log_config_t *traffic_log;
+    traffic_session_t *session;
+    const char *direction;
+} io_copy_arg_t;
+
 static void *io_copy_thread(void *arg) {
-    int *fds = (int *)arg;
-    int src = fds[0];
-    int dst = fds[1];
+    io_copy_arg_t *copy_arg = (io_copy_arg_t *)arg;
+    int src = copy_arg->src;
+    int dst = copy_arg->dst;
+    traffic_log_config_t *traffic_log = copy_arg->traffic_log;
+    traffic_session_t *session = copy_arg->session;
+    const char *direction = copy_arg->direction;
+    free(copy_arg);
     
     char buffer[BUFFER_SIZE];
     ssize_t n;
     
     while ((n = recv(src, buffer, sizeof(buffer), 0)) > 0) {
+        if (traffic_log && session) {
+            traffic_log_data(traffic_log, session, direction, buffer, n);
+        }
         if (send(dst, buffer, n, 0) <= 0) {
             break;
         }
     }
     
     shutdown(dst, SHUT_WR);
-    free(fds);
     return NULL;
 }
 
-static void io_bridge(int fd1, int fd2) {
-    int *fds1 = malloc(sizeof(int) * 2);
-    int *fds2 = malloc(sizeof(int) * 2);
-    fds1[0] = fd1;
-    fds1[1] = fd2;
-    fds2[0] = fd2;
-    fds2[1] = fd1;
+static void io_bridge(int fd1, int fd2, traffic_log_config_t *traffic_log, traffic_session_t *session) {
+    io_copy_arg_t *arg1 = malloc(sizeof(io_copy_arg_t));
+    arg1->src = fd1;
+    arg1->dst = fd2;
+    arg1->traffic_log = traffic_log;
+    arg1->session = session;
+    arg1->direction = "sent";
+    
+    io_copy_arg_t *arg2 = malloc(sizeof(io_copy_arg_t));
+    arg2->src = fd2;
+    arg2->dst = fd1;
+    arg2->traffic_log = traffic_log;
+    arg2->session = session;
+    arg2->direction = "received";
     
     pthread_t thread;
-    pthread_create(&thread, NULL, io_copy_thread, fds1);
+    pthread_create(&thread, NULL, io_copy_thread, arg1);
     pthread_detach(thread);
     
-    io_copy_thread(fds2);
+    io_copy_thread(arg2);
 }
 
 static void *handle_normal(void *arg) {
     connection_arg_t *conn_arg = (connection_arg_t *)arg;
     int client_fd = conn_arg->client_fd;
     rule_t *rule = conn_arg->rule;
+    char client_ip[INET_ADDRSTRLEN];
+    strncpy(client_ip, conn_arg->client_ip, sizeof(client_ip));
     free(conn_arg);
     
     int target_fd = -1;
+    const char *selected_target = NULL;
     
-    for (int i = 0; i < rule->target_count; i++) {
-        target_t *target = rule->targets[i];
-        target_fd = connect_target(target->address);
-        if (target_fd >= 0) {
-            break;
+    if (rule->routing && rule->routing->enabled) {
+        selected_target = routing_config_match(rule->routing, client_ip, time(NULL));
+        if (selected_target) {
+            log_debug("[%s] Routing matched target: %s", rule->name, selected_target);
+            target_fd = connect_target(selected_target);
         }
-        log_error("[%s] Failed to connect to target: %s", rule->name, target->address);
+    }
+    
+    if (target_fd < 0) {
+        for (int i = 0; i < rule->target_count; i++) {
+            target_t *target = rule->targets[i];
+            selected_target = target->address;
+            target_fd = connect_target(target->address);
+            if (target_fd >= 0) {
+                break;
+            }
+            log_error("[%s] Failed to connect to target: %s", rule->name, target->address);
+        }
     }
     
     if (target_fd < 0) {
@@ -124,9 +162,20 @@ static void *handle_normal(void *arg) {
         return NULL;
     }
     
-    log_debug("[%s] Connection established to target", rule->name);
+    log_debug("[%s] Connection established to target: %s", rule->name, selected_target);
     
-    io_bridge(client_fd, target_fd);
+    traffic_session_t *session = NULL;
+    if (rule->traffic_log && rule->traffic_log->enabled) {
+        session = traffic_session_create(client_ip, selected_target);
+        traffic_log_session_start(rule->traffic_log, session);
+    }
+    
+    io_bridge(client_fd, target_fd, rule->traffic_log, session);
+    
+    if (session) {
+        traffic_log_session_end(rule->traffic_log, session);
+        traffic_session_free(session);
+    }
     
     close(target_fd);
     close(client_fd);
@@ -155,6 +204,8 @@ static void *handle_regexp(void *arg) {
     connection_arg_t *conn_arg = (connection_arg_t *)arg;
     int client_fd = conn_arg->client_fd;
     rule_t *rule = conn_arg->rule;
+    char client_ip[INET_ADDRSTRLEN];
+    strncpy(client_ip, conn_arg->client_ip, sizeof(client_ip));
     free(conn_arg);
     
     char first_packet[2048];
@@ -165,6 +216,14 @@ static void *handle_regexp(void *arg) {
         log_error("[%s] Failed to get first packet", rule->name);
         close(client_fd);
         return NULL;
+    }
+    
+    if (rule->http_disguise && rule->http_disguise->enabled) {
+        size_t data_len = packet_size;
+        if (http_disguise_inject(rule->http_disguise, first_packet, sizeof(first_packet), &data_len)) {
+            packet_size = data_len;
+            log_debug("[%s] HTTP headers injected", rule->name);
+        }
     }
     
     int target_fd = -1;
@@ -191,14 +250,33 @@ static void *handle_regexp(void *arg) {
     log_debug("[%s] Connection matched and established to target: %s", 
               rule->name, matched_target->address);
     
+    traffic_session_t *session = NULL;
+    if (rule->traffic_log && rule->traffic_log->enabled) {
+        session = traffic_session_create(client_ip, matched_target->address);
+        traffic_log_session_start(rule->traffic_log, session);
+    }
+    
     if (send(target_fd, first_packet, packet_size, 0) <= 0) {
         log_error("[%s] Failed to send first packet to target", rule->name);
+        if (session) {
+            traffic_log_session_end(rule->traffic_log, session);
+            traffic_session_free(session);
+        }
         close(target_fd);
         close(client_fd);
         return NULL;
     }
     
-    io_bridge(client_fd, target_fd);
+    if (session) {
+        traffic_log_data(rule->traffic_log, session, "sent", first_packet, packet_size);
+    }
+    
+    io_bridge(client_fd, target_fd, rule->traffic_log, session);
+    
+    if (session) {
+        traffic_log_session_end(rule->traffic_log, session);
+        traffic_session_free(session);
+    }
     
     close(target_fd);
     close(client_fd);
@@ -277,6 +355,7 @@ void *listen_rule(void *arg) {
         connection_arg_t *conn_arg = malloc(sizeof(connection_arg_t));
         conn_arg->client_fd = client_fd;
         conn_arg->rule = rule;
+        strncpy(conn_arg->client_ip, client_ip, sizeof(conn_arg->client_ip));
         
         pthread_t thread;
         if (rule->enable_regexp) {

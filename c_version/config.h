@@ -4,6 +4,10 @@
 #include <stdbool.h>
 #include <regex.h>
 #include "logger.h"
+#include "protocol_http.h"
+#include "protocol_tls.h"
+#include "routing.h"
+#include "traffic_log.h"
 
 typedef struct {
     char *regexp_str;
@@ -24,12 +28,17 @@ typedef struct {
     int target_count;
     unsigned long first_packet_timeout;
     blacklist_node_t *blacklist;
+    http_disguise_config_t *http_disguise;
+    tls_disguise_config_t *tls_disguise;
+    routing_config_t *routing;
+    traffic_log_config_t *traffic_log;
 } rule_t;
 
 typedef struct {
     log_level_t log_level;
     rule_t **rules;
     int rule_count;
+    char *crypto_key;
 } config_t;
 
 config_t *config_load(const char *path);
