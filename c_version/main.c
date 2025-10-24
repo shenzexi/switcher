@@ -6,6 +6,7 @@
 #include "logger.h"
 #include "config.h"
 #include "core.h"
+#include "crypto.h"
 
 #define VERSION "2.0"
 
@@ -16,6 +17,7 @@ static void signal_handler(int signum) {
     if (global_config) {
         config_free(global_config);
     }
+    crypto_cleanup();
     exit(0);
 }
 
@@ -41,7 +43,9 @@ int main(int argc, char *argv[]) {
     
     logger_set_level(global_config->log_level);
     
-    log_info("Switcher %s", VERSION);
+    crypto_init(global_config->crypto_key);
+    
+    log_info("Switcher %s with advanced features", VERSION);
     
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
@@ -58,6 +62,7 @@ int main(int argc, char *argv[]) {
     
     free(threads);
     config_free(global_config);
+    crypto_cleanup();
     
     log_info("Program exited");
     

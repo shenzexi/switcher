@@ -1,0 +1,112 @@
+{
+  "log_level": "debug",
+  "crypto_key": "my_secure_encryption_key_2024",
+  "rules": [
+    {
+      "name": "http-with-disguise",
+      "listen": "0.0.0.0:8080",
+      "enable_regexp": true,
+      "first_packet_timeout": 5000,
+      "http_disguise": {
+        "enabled": true,
+        "headers": {
+          "X-Forwarded-For": "203.0.113.1",
+          "X-Real-IP": "203.0.113.1",
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+          "X-Custom-Header": "CustomValue"
+        }
+      },
+      "routing": {
+        "enabled": true,
+        "conditions": [
+          {
+            "target": "192.168.1.100:80",
+            "time_ranges": [
+              {"start": "09:00", "end": "17:00"}
+            ],
+            "ip_ranges": [
+              {"start": "192.168.1.1", "end": "192.168.1.255"}
+            ]
+          },
+          {
+            "target": "192.168.2.100:80",
+            "time_ranges": [
+              {"start": "18:00", "end": "23:59"}
+            ]
+          }
+        ]
+      },
+      "traffic_log": {
+        "enabled": true,
+        "log_file": "traffic_http.log",
+        "log_content": true,
+        "max_content_bytes": 512
+      },
+      "targets": [
+        {
+          "address": "127.0.0.1:8081",
+          "regexp": "^GET"
+        },
+        {
+          "address": "127.0.0.1:8082",
+          "regexp": "^POST"
+        }
+      ],
+      "blacklist": {
+        "10.0.0.1": true,
+        "10.0.0.2": true
+      }
+    },
+    {
+      "name": "tls-with-disguise",
+      "listen": "0.0.0.0:8443",
+      "enable_regexp": false,
+      "tls_disguise": {
+        "enabled": true,
+        "common_name": "www.google.com"
+      },
+      "traffic_log": {
+        "enabled": true,
+        "log_file": "traffic_tls.log",
+        "log_content": false
+      },
+      "targets": [
+        {
+          "address": "127.0.0.1:9443"
+        }
+      ]
+    },
+    {
+      "name": "time-based-routing",
+      "listen": "0.0.0.0:9000",
+      "enable_regexp": false,
+      "routing": {
+        "enabled": true,
+        "conditions": [
+          {
+            "target": "10.1.1.10:3000",
+            "time_ranges": [
+              {"start": "00:00", "end": "12:00"}
+            ]
+          },
+          {
+            "target": "10.1.1.20:3000",
+            "time_ranges": [
+              {"start": "12:00", "end": "23:59"}
+            ]
+          }
+        ]
+      },
+      "traffic_log": {
+        "enabled": true,
+        "log_file": "traffic_routing.log",
+        "log_content": false
+      },
+      "targets": [
+        {
+          "address": "127.0.0.1:3000"
+        }
+      ]
+    }
+  ]
+}
